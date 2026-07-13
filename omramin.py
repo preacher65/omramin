@@ -291,6 +291,7 @@ def garmin_login(config_path: str) -> T.Optional[GC.Garmin]:
         L.debug(f"Attempting Garmin login using cached tokens for {email}")
         gc.login(tokenstore=tokendata)
         L.debug(f"Garmin login successful using cached tokens for {email}")
+        persist_garmin_tokens(config_path, email, gc, previous_tokendata=tokendata)
 
     except (FileNotFoundError, binascii.Error, KeyError, GC.GarminConnectAuthenticationError):
         # Precedence: env > config > prompt
@@ -377,7 +378,7 @@ def garmin_login(config_path: str) -> T.Optional[GC.Garmin]:
                 L.warning(f"Failed to save config: {e}")
 
         # Save tokens to keyring
-        save_service_tokens(config_path, "garmin", email, gc.client.dumps())  # pylint: disable=no-member
+        persist_garmin_tokens(config_path, email, gc, previous_tokendata=tokendata)
 
     except (GC.GarminConnectTooManyRequestsError, GC.GarminConnectConnectionError):
         L.error("Failed to login to Garmin Connect", exc_info=True)
@@ -698,8 +699,7 @@ def save_service_tokens(config_path: str, service: str, email: str, tokendata: s
         service_name, username = _keyring_id(service, email)
         L.debug(
             f"Saving {service} token: length={len(tokendata)}, "
-            f"service={service_name!r}, username={username!r}, "
-            f"preview={tokendata[:50]}..."
+            f"service={service_name!r}, username={username!r}"
         )
         backend.set_password(service_name, username, tokendata)
         L.debug(f"Saved {service} tokens to keyring backend")
@@ -708,6 +708,34 @@ def save_service_tokens(config_path: str, service: str, email: str, tokendata: s
     except Exception as e:  # pylint: disable=broad-except
         L.error(f"Failed to save {service} tokens: {e}")
         return False
+
+
+def persist_garmin_tokens(
+    config_path: str,
+    email: str,
+    gc: GC.Garmin,
+    *,
+    previous_tokendata: T.Optional[str] = None,
+) -> bool:
+    """Persist changed Garmin tokens using omramin's configured keyring backend."""
+
+    try:
+        current_tokendata = gc.client.dumps()  # pylint: disable=no-member
+        if previous_tokendata is None:
+            previous_tokendata = load_service_tokens(config_path, "garmin", email)
+
+        if current_tokendata == previous_tokendata:
+            return True
+
+        if save_service_tokens(config_path, "garmin", email, current_tokendata):
+            return True
+
+        L.warning("Failed to persist refreshed Garmin tokens")
+
+    except Exception as e:  # pylint: disable=broad-except
+        L.warning(f"Failed to persist refreshed Garmin tokens: {e}")
+
+    return False
 
 
 def clear_service_tokens(config_path: str, service: str, email: str) -> bool:
@@ -2025,10 +2053,15 @@ def sync_device(
         L.info("Failed to login to OMRON connect or Garmin Connect.")
         return
 
-    for device in devices:
-        ocDev = OC.OmronDevice(**device)
-        omron_sync_device_to_garmin(oc, gc, ocDev, startLocal, endLocal, opts=opts)
-        L.info(f"Device '{device['name']}' successfully synced.")
+    try:
+        for device in devices:
+            ocDev = OC.OmronDevice(**device)
+            omron_sync_device_to_garmin(oc, gc, ocDev, startLocal, endLocal, opts=opts)
+            L.info(f"Device '{device['name']}' successfully synced.")
+
+    finally:
+        email = getattr(gc, "username", "") or _E("GARMIN_EMAIL") or config.get("garmin", {}).get("email", "")
+        persist_garmin_tokens(config_path, email, gc)
 
 
 ########################################################################################################################
