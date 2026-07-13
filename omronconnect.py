@@ -921,6 +921,10 @@ class OmronConnect2(OmronConnect):
                     continue
 
                 measurementDate = int(m["measurementDate"])
+                if 0 < searchDateFrom and measurementDate < searchDateFrom:
+                    L.debug(f"skipping date: {measurementDate} < {searchDateFrom}")
+                    continue
+
                 if 0 < searchDateTo < measurementDate:
                     L.debug(f"skipping date: {measurementDate} > {searchDateTo}")
                     continue
