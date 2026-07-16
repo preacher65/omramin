@@ -1541,6 +1541,92 @@ def _bpm_record_as_measurement(record: BPMCSVRecord) -> OC.BPMeasurement:
     )
 
 
+def garmin_get_bp_records_in_range(
+    gc: GC.Garmin, startdate: str, enddate: str
+) -> T.List[T.Tuple[T.Dict[str, T.Any], datetime]]:
+    """Return Garmin blood-pressure records whose local measurement date is in the inclusive range."""
+
+    start = datetime.fromisoformat(startdate).date()
+    end = datetime.fromisoformat(enddate).date()
+    gcData = gc.get_blood_pressure(startdate=startdate, enddate=enddate)
+    if not isinstance(gcData, dict):
+        raise ValueError("Garmin blood-pressure response is not a dictionary")
+
+    summaries = gcData.get("measurementSummaries")
+    if not isinstance(summaries, list):
+        raise ValueError("Garmin blood-pressure summaries are not a list")
+
+    records_by_version: T.Dict[T.Tuple[type, T.Any], T.Tuple[T.Dict[str, T.Any], datetime]] = {}
+    version_dates: T.Dict[T.Tuple[type, T.Any], T.Any] = {}
+    deletion_identities: T.Dict[str, T.Tuple[type, T.Any]] = {}
+
+    for summary in summaries:
+        if not isinstance(summary, dict):
+            raise ValueError("Garmin blood-pressure summary is not a dictionary")
+
+        measurements = summary.get("measurements")
+        if not isinstance(measurements, list):
+            raise ValueError("Garmin blood-pressure measurements are not a list")
+
+        for metric in measurements:
+            if not isinstance(metric, dict):
+                raise ValueError("Garmin blood-pressure measurement is not a dictionary")
+
+            timestamp = metric.get("measurementTimestampLocal")
+            if not timestamp:
+                raise ValueError("Garmin blood-pressure measurement has no local timestamp")
+
+            try:
+                measured_at = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+
+            except ValueError as e:
+                raise ValueError("Garmin blood-pressure measurement has an invalid local timestamp") from e
+
+            version_value = metric.get("version")
+            if type(version_value) is int:
+                if version_value < 0:
+                    raise ValueError("Garmin blood-pressure measurement has no valid version")
+
+                deletion_version = str(version_value)
+
+            elif isinstance(version_value, str):
+                if not version_value:
+                    raise ValueError("Garmin blood-pressure measurement has no valid version")
+
+                if version_value[0].isspace() or version_value[-1].isspace():
+                    raise ValueError("Garmin blood-pressure measurement has no valid version")
+
+                deletion_version = version_value
+
+            else:
+                raise ValueError("Garmin blood-pressure measurement has no valid version")
+
+            version_identity = (type(version_value), version_value)
+            previous_identity = deletion_identities.get(deletion_version)
+            if previous_identity is not None and previous_identity != version_identity:
+                raise ValueError("Garmin blood-pressure versions have conflicting deletion identities")
+
+            deletion_identities[deletion_version] = version_identity
+            measured_date = measured_at.date()
+
+            previous_date = version_dates.get(version_identity)
+            if previous_date is not None and previous_date != measured_date:
+                raise ValueError("Duplicate Garmin blood-pressure version has conflicting local dates")
+
+            version_dates[version_identity] = measured_date
+
+            if not (start <= measured_date <= end):
+                continue
+
+            safe_metric = dict(metric)
+            safe_metric["version"] = version_value
+            records_by_version.setdefault(version_identity, (safe_metric, measured_at))
+
+    records = list(records_by_version.values())
+    records.sort(key=lambda item: item[1].isoformat())
+    return records
+
+
 def garmin_get_weighins(gc: GC.Garmin, startdate: str, enddate: str) -> T.Dict[str, str]:
     # search dates are in local time
     gcData = gc.get_weigh_ins(startdate=startdate, enddate=enddate)
@@ -2422,6 +2508,91 @@ def garmin_login_cmd(ctx: click.Context, email: str, password: str, is_cn: bool,
 
             else:
                 os.environ[key] = value
+
+
+@garmin_group.command(name="delete-bpm")
+@click.option("--from", "from_date", required=True, help="First measurement date to include (YYYY-MM-DD)")
+@click.option("--to", "to_date", required=True, help="Last measurement date to include (YYYY-MM-DD)")
+@click.option("--confirm", is_flag=True, help="Delete the listed Garmin blood-pressure records")
+@click.pass_context
+def garmin_delete_bpm_cmd(ctx: click.Context, from_date: str, to_date: str, confirm: bool) -> None:
+    """List or delete Garmin blood-pressure records in an explicit inclusive date range."""
+
+    config_path = ctx.obj["config_path"]
+
+    try:
+        start = parse_date_string(from_date).date()
+        end = parse_date_string(to_date).date()
+
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+
+    if start > end:
+        raise click.UsageError(f"Invalid date range: --from {start.isoformat()} is after --to {end.isoformat()}")
+
+    try:
+        gc = garmin_login(config_path)
+
+    except LoginError as e:
+        raise click.ClickException("Failed to login to Garmin Connect") from e
+
+    if not gc:
+        raise click.ClickException("Failed to login to Garmin Connect")
+
+    email = getattr(gc, "username", "") or _E("GARMIN_EMAIL")
+    deleted = 0
+    failed = 0
+    records = None
+
+    try:
+        try:
+            records = garmin_get_bp_records_in_range(gc, start.isoformat(), end.isoformat())
+
+        except Exception:  # pylint: disable=broad-except
+            pass
+
+        if records is not None:
+            for metric, measured_at in records:
+                systolic = metric.get("systolic", "n/a")
+                diastolic = metric.get("diastolic", "n/a")
+                pulse = metric.get("pulse", "n/a")
+                click.echo(
+                    f"{measured_at.isoformat()} | systolic={systolic} | diastolic={diastolic} | pulse={pulse}"
+                )
+
+            if not confirm:
+                click.echo(f"Dry run: {len(records)} Garmin blood-pressure record(s) found; nothing was deleted.")
+                return
+
+            for metric, measured_at in records:
+                try:
+                    version_value = metric["version"]
+                    version = str(version_value) if type(version_value) is int else version_value
+                    cdate = measured_at.date().isoformat()
+                    gc.delete_blood_pressure(version=version, cdate=cdate)
+                    deleted += 1
+                    click.echo(f"Deleted Garmin blood-pressure record at {measured_at.isoformat()}")
+
+                except Exception as e:  # pylint: disable=broad-except
+                    failed += 1
+                    click.echo(
+                        f"Failed to delete Garmin blood-pressure record at {measured_at.isoformat()} "
+                        f"({type(e).__name__})",
+                        err=True,
+                    )
+
+            click.echo(f"Deletion summary: requested={len(records)}, deleted={deleted}, failed={failed}")
+
+    finally:
+        persist_garmin_tokens(config_path, email, gc)
+
+    if records is None:
+        raise click.ClickException(
+            "Unable to safely retrieve Garmin blood-pressure records; nothing was deleted."
+        ) from None
+
+    if failed:
+        raise click.exceptions.Exit(1)
 
 
 @garmin_group.command(name="logout")

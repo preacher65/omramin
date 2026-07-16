@@ -28,6 +28,8 @@ Sync **blood pressure** and **weight** measurements from **OMRON connect** to **
   - [Configuration](#configuration)
   - [Adding a Device](#adding-a-device)
   - [Synchronizing to Garmin Connect](#synchronizing-to-garmin-connect)
+  - [Importing blood pressure from CSV](#importing-blood-pressure-from-csv)
+  - [Deleting Garmin Blood-Pressure Records](#deleting-garmin-blood-pressure-records)
   - [Debugging](#debugging)
 - [Commands](#commands)
 - [Changelog](CHANGELOG.md)
@@ -303,6 +305,27 @@ command writes only to Garmin Connect and never contacts OMRON.
 
 ---
 
+### Deleting Garmin Blood-Pressure Records
+
+Deletion is always limited to an explicit inclusive date range and affects Garmin Connect only. Without `--confirm`,
+the command lists matching records and performs a dry run:
+
+```sh
+omramin garmin delete-bpm --from 2026-04-01 --to 2026-07-13
+```
+
+Add `--confirm` to delete the listed records from Garmin Connect:
+
+```sh
+omramin garmin delete-bpm --from 2026-04-01 --to 2026-07-13 --confirm
+```
+
+The command does not delete records from OMRON. A later OMRON sync can restore deleted Garmin readings if they remain
+in OMRON and fall within the resynchronised date range. The command refuses to delete anything if Garmin does not
+provide a complete, valid set of local timestamps, deletion dates, and record versions for the requested range.
+
+---
+
 ### Debugging
 
 Enable verbose logging:
@@ -330,7 +353,7 @@ OMRAMIN_GARMIN_DEBUG=1 omramin sync  # Garmin API only
 | `list`   | List configured devices                                           |
 | `config` | Edit device settings                                              |
 | `remove` | Remove a device                                                   |
-| `garmin` | Garmin Connect authentication (login/logout)                      |
+| `garmin` | Garmin Connect authentication and blood-pressure deletion         |
 | `omron`  | OMRON Connect operations (login/logout/list/export)                |
 
 ### Common Usage
