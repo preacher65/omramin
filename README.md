@@ -353,7 +353,7 @@ OMRAMIN_GARMIN_DEBUG=1 omramin sync  # Garmin API only
 | `list`   | List configured devices                                           |
 | `config` | Edit device settings                                              |
 | `remove` | Remove a device                                                   |
-| `garmin` | Garmin Connect authentication and blood-pressure deletion         |
+| `garmin` | Garmin Connect authentication and blood-pressure tools            |
 | `omron`  | OMRON Connect operations (login/logout/list/export)                |
 
 ### Common Usage
