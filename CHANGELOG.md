@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.0
+
+- **Guarded Garmin blood-pressure CSV import**: Added `omramin garmin import-bpm` with strict input validation, fail-closed conflict handling, dry-run behavior by default, and an explicit `--confirm` requirement for uploads.
+- **Guarded Garmin blood-pressure range deletion**: Added `omramin garmin delete-bpm` with mandatory inclusive date bounds, fail-closed record validation, dry-run behavior by default, and an explicit `--confirm` requirement for deletion.
+- **Compatibility validation**: The full 79-test suite passes with garminconnect 0.3.0 and 0.3.6. No live Garmin or OMRON API tests were performed during release preparation.
+
 ## v0.3.0
 
 - **Garmin auth rewritten**: Migrated to garminconnect>=0.3.0 due to Garmin SSO/OAuth changes; replaces garth-based authentication. Re-login required.
