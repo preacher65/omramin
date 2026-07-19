@@ -28,6 +28,8 @@ Sync **blood pressure** and **weight** measurements from **OMRON connect** to **
   - [Configuration](#configuration)
   - [Adding a Device](#adding-a-device)
   - [Synchronizing to Garmin Connect](#synchronizing-to-garmin-connect)
+  - [Importing blood pressure from CSV](#importing-blood-pressure-from-csv)
+  - [Deleting Garmin Blood-Pressure Records](#deleting-garmin-blood-pressure-records)
   - [Debugging](#debugging)
 - [Commands](#commands)
 - [Changelog](CHANGELOG.md)
@@ -277,6 +279,53 @@ Duplicates are automatically detected and skipped.
 
 ---
 
+### Importing blood pressure from CSV
+
+The import is a dry run unless `--confirm` is supplied:
+
+```sh
+omramin garmin import-bpm blood-pressure.csv
+omramin garmin import-bpm blood-pressure.csv --confirm
+```
+
+The CSV must be UTF-8, use exactly these columns in this order, and give every timestamp to whole-second precision
+with an explicit UTC offset or `Z`:
+
+```csv
+timestamp,systolic,diastolic,pulse
+2026-04-01T08:15:00+01:00,128,85,71
+2026-04-02T09:22:00+01:00,131,82,68
+```
+
+Completely empty physical lines are ignored, including before the header. Whitespace-only lines, leading or trailing
+whitespace in any field, multiline CSV records, and fractional-second timestamps are rejected. Exact duplicate input
+rows are collapsed and reported. Conflicting input or Garmin readings at the same UTC instant are rejected before any
+upload. A reading is already present only when its UTC instant, systolic, diastolic, and pulse values all match. This
+command writes only to Garmin Connect and never contacts OMRON.
+
+---
+
+### Deleting Garmin Blood-Pressure Records
+
+Deletion is always limited to an explicit inclusive date range and affects Garmin Connect only. Without `--confirm`,
+the command lists matching records and performs a dry run:
+
+```sh
+omramin garmin delete-bpm --from 2026-04-01 --to 2026-07-13
+```
+
+Add `--confirm` to delete the listed records from Garmin Connect:
+
+```sh
+omramin garmin delete-bpm --from 2026-04-01 --to 2026-07-13 --confirm
+```
+
+The command does not delete records from OMRON. A later OMRON sync can restore deleted Garmin readings if they remain
+in OMRON and fall within the resynchronised date range. The command refuses to delete anything if Garmin does not
+provide a complete, valid set of local timestamps, deletion dates, and record versions for the requested range.
+
+---
+
 ### Debugging
 
 Enable verbose logging:
@@ -304,7 +353,7 @@ OMRAMIN_GARMIN_DEBUG=1 omramin sync  # Garmin API only
 | `list`   | List configured devices                                           |
 | `config` | Edit device settings                                              |
 | `remove` | Remove a device                                                   |
-| `garmin` | Garmin Connect authentication (login/logout)                      |
+| `garmin` | Garmin Connect authentication and blood-pressure tools            |
 | `omron`  | OMRON Connect operations (login/logout/list/export)                |
 
 ### Common Usage
