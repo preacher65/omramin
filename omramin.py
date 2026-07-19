@@ -30,9 +30,10 @@ import logging.config
 import os
 import pathlib
 import platform
+import re
 import tempfile
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import cache, wraps
 
 import click
@@ -81,6 +82,32 @@ class MeasurementSyncHandler:
     measurement_type: T.Type  # OC.WeightMeasurement or OC.BPMeasurement
     delete_key_field: str  # "samplePk" or "version"
     log_name: str  # "weigh-in" or "blood pressure"
+
+
+@dataclasses.dataclass(frozen=True)
+class BPMCSVRecord:
+    """A validated blood-pressure reading from the strict import CSV."""
+
+    timestamp: datetime
+    timestamp_text: str
+    systolic: int
+    diastolic: int
+    pulse: int
+    line_number: int
+
+    @property
+    def utc_instant(self) -> datetime:
+        """Return the represented whole-second instant in UTC."""
+        return self.timestamp.astimezone(timezone.utc)
+
+    @property
+    def comparison_values(self) -> T.Tuple[int, int, int]:
+        """Return the blood-pressure values used for Garmin comparison."""
+        return self.systolic, self.diastolic, self.pulse
+
+
+class GarminBPMConflictError(ValueError):
+    """A safe-to-report conflicting Garmin reading at one UTC instant."""
 
 
 ########################################################################################################################
@@ -1359,6 +1386,161 @@ def garmin_get_bp_measurements(gc: GC.Garmin, startdate: str, enddate: str) -> T
     return gcMeasurements
 
 
+def parse_bpm_csv(csv_path: str) -> T.Tuple[T.List[BPMCSVRecord], int, int]:
+    """Parse and fully validate the strict blood-pressure CSV contract."""
+    expected_header = ["timestamp", "systolic", "diastolic", "pulse"]
+    timestamp_pattern = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})")
+    input_rows = 0
+    duplicate_rows = 0
+    records: T.List[BPMCSVRecord] = []
+    exact_rows: T.Set[T.Tuple[str, str, str, str]] = set()
+    identities: T.Dict[datetime, BPMCSVRecord] = {}
+
+    try:
+        with open(csv_path, "r", encoding="utf-8-sig", newline="") as csv_file:
+            physical_lines = csv_file.readlines()
+    except (OSError, UnicodeError) as exc:
+        raise click.ClickException(f"Cannot read CSV file: {exc}") from exc
+
+    if not physical_lines:
+        raise click.ClickException("CSV file is empty")
+
+    header_found = False
+    for line_number, physical_line in enumerate(physical_lines, start=1):
+        line_content = physical_line.removesuffix("\n").removesuffix("\r")
+        if not line_content:
+            continue
+        if line_content.isspace():
+            raise click.ClickException(f"CSV line {line_number}: whitespace-only lines are not allowed")
+
+        try:
+            row = next(csv.reader([physical_line], strict=True))
+        except (csv.Error, UnicodeError) as exc:
+            raise click.ClickException(f"CSV line {line_number}: invalid or multiline CSV record") from exc
+
+        if any("\r" in field or "\n" in field for field in row):
+            raise click.ClickException(f"CSV line {line_number}: multiline CSV records are not allowed")
+        if any(field != field.strip() for field in row):
+            raise click.ClickException(f"CSV line {line_number}: leading or trailing whitespace is not allowed")
+
+        if not header_found:
+            if row != expected_header:
+                raise click.ClickException(
+                    f"CSV line {line_number}: header must be exactly timestamp,systolic,diastolic,pulse"
+                )
+            header_found = True
+            continue
+
+        input_rows += 1
+        if len(row) != 4:
+            raise click.ClickException(f"CSV line {line_number}: expected exactly 4 fields")
+
+        exact_row = T.cast(T.Tuple[str, str, str, str], tuple(row))
+        if exact_row in exact_rows:
+            duplicate_rows += 1
+            continue
+
+        timestamp_text = row[0]
+        if "." in timestamp_text.partition("T")[2]:
+            raise click.ClickException(f"CSV line {line_number}: fractional-second timestamps are not supported")
+        if timestamp_pattern.fullmatch(timestamp_text) is None:
+            raise click.ClickException(
+                f"CSV line {line_number}: timestamp must be ISO 8601 whole seconds with a UTC offset or Z"
+            )
+        try:
+            timestamp = datetime.fromisoformat(timestamp_text.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise click.ClickException(f"CSV line {line_number}: timestamp is not valid ISO 8601") from exc
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            raise click.ClickException(f"CSV line {line_number}: timestamp must include a UTC offset or Z")
+
+        values = []
+        for name, text_value in zip(expected_header[1:], row[1:]):
+            if not text_value.isascii() or not text_value.isdecimal():
+                raise click.ClickException(f"CSV line {line_number}: {name} must be a positive decimal integer")
+            value = int(text_value, 10)
+            if value <= 0:
+                raise click.ClickException(f"CSV line {line_number}: {name} must be a positive decimal integer")
+            values.append(value)
+
+        record = BPMCSVRecord(timestamp, timestamp_text, *values, line_number)
+        prior = identities.get(record.utc_instant)
+        if prior is not None:
+            raise click.ClickException(
+                f"CSV line {line_number}: reading conflicts with line {prior.line_number} at the same instant; "
+                "Garmin duplicate matching cannot distinguish them safely"
+            )
+        exact_rows.add(exact_row)
+        identities[record.utc_instant] = record
+        records.append(record)
+
+    if not header_found:
+        raise click.ClickException("CSV contains no header; expected timestamp,systolic,diastolic,pulse")
+
+    if not records:
+        raise click.ClickException("CSV contains a header but no blood-pressure readings")
+    records.sort(key=lambda record: record.utc_instant)
+    return records, input_rows, duplicate_rows
+
+
+def _format_bpm_utc_instant(instant: datetime) -> str:
+    return instant.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _garmin_bpm_identities(response: T.Any) -> T.Dict[datetime, T.Tuple[int, int, int]]:
+    """Validate Garmin BP response values keyed by their UTC whole-second instant."""
+    if not isinstance(response, dict) or not isinstance(response.get("measurementSummaries"), list):
+        raise ValueError("unexpected blood-pressure response structure")
+
+    identities: T.Dict[datetime, T.Tuple[int, int, int]] = {}
+    for summary in response["measurementSummaries"]:
+        if not isinstance(summary, dict) or not isinstance(summary.get("measurements"), list):
+            raise ValueError("unexpected blood-pressure summary structure")
+        for measurement in summary["measurements"]:
+            if not isinstance(measurement, dict):
+                raise ValueError("unexpected blood-pressure measurement structure")
+            timestamp_text = measurement.get("measurementTimestampGMT")
+            if not isinstance(timestamp_text, str) or not timestamp_text or timestamp_text != timestamp_text.strip():
+                raise ValueError("blood-pressure measurement has no valid GMT timestamp")
+            try:
+                parsed = datetime.fromisoformat(timestamp_text.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError("blood-pressure measurement has an invalid GMT timestamp") from exc
+            if "T" not in timestamp_text or parsed.microsecond != 0:
+                raise ValueError("blood-pressure measurement does not identify a UTC whole-second instant")
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            elif parsed.utcoffset() != timedelta(0):
+                raise ValueError("blood-pressure GMT timestamp is not UTC")
+            parsed_utc = parsed.astimezone(timezone.utc)
+
+            values = []
+            for field in ("systolic", "diastolic", "pulse"):
+                value = measurement.get(field)
+                if type(value) is not int or value <= 0:
+                    raise ValueError(f"blood-pressure measurement has no valid {field}")
+                values.append(value)
+            comparison_values = T.cast(T.Tuple[int, int, int], tuple(values))
+
+            prior = identities.get(parsed_utc)
+            if prior is not None and prior != comparison_values:
+                raise GarminBPMConflictError(
+                    f"Garmin has conflicting blood-pressure readings at {_format_bpm_utc_instant(parsed_utc)}"
+                )
+            identities[parsed_utc] = comparison_values
+    return identities
+
+
+def _bpm_record_as_measurement(record: BPMCSVRecord) -> OC.BPMeasurement:
+    return OC.BPMeasurement(
+        systolic=record.systolic,
+        diastolic=record.diastolic,
+        pulse=record.pulse,
+        measurementDate=int(record.timestamp.timestamp() * 1000),
+        timeZone=record.timestamp.tzinfo,
+    )
+
+
 def garmin_get_weighins(gc: GC.Garmin, startdate: str, enddate: str) -> T.Dict[str, str]:
     # search dates are in local time
     gcData = gc.get_weigh_ins(startdate=startdate, enddate=enddate)
@@ -2076,6 +2258,98 @@ def sync_device(
 @click.pass_context
 def garmin_group(_ctx: click.Context) -> None:
     """Manage Garmin Connect authentication."""
+
+
+@garmin_group.command(name="import-bpm")
+@click.argument("csv_path", type=click.Path(exists=True, dir_okay=False, readable=True, path_type=str))
+@click.option("--confirm", is_flag=True, help="Upload new readings; the default is a dry run.")
+@click.pass_context
+def garmin_import_bpm_cmd(ctx: click.Context, csv_path: str, confirm: bool) -> None:
+    """Import one strict blood-pressure CSV into Garmin Connect."""
+    records, input_rows, duplicate_rows = parse_bpm_csv(csv_path)
+    config_path = ctx.obj["config_path"]
+    try:
+        config = U.json_load(config_path)
+    except FileNotFoundError:
+        config = DEFAULT_CONFIG.copy()
+
+    gc = None
+    primary_error: T.Optional[BaseException] = None
+    try:
+        try:
+            gc = garmin_login(config_path)
+        except LoginError as exc:
+            raise click.ClickException("Garmin login failed") from exc
+        if gc is None:
+            raise click.ClickException("Garmin login failed")
+
+        startdate = (min(record.utc_instant.date() for record in records) - timedelta(days=1)).isoformat()
+        enddate = (max(record.utc_instant.date() for record in records) + timedelta(days=1)).isoformat()
+        try:
+            response = gc.get_blood_pressure(startdate=startdate, enddate=enddate)
+            existing = _garmin_bpm_identities(response)
+        except GarminBPMConflictError as exc:
+            raise click.ClickException(f"{exc}; no readings were uploaded") from None
+        except Exception as exc:
+            raise click.ClickException("Garmin blood-pressure comparison failed; no readings were uploaded") from exc
+
+        statuses = []
+        for record in records:
+            existing_values = existing.get(record.utc_instant)
+            if existing_values is not None and existing_values != record.comparison_values:
+                raise click.ClickException(
+                    f"Garmin has a conflicting blood-pressure reading at "
+                    f"{_format_bpm_utc_instant(record.utc_instant)}; no readings were uploaded"
+                )
+            statuses.append((record, existing_values == record.comparison_values))
+        for record, already_present in statuses:
+            status = "ALREADY PRESENT" if already_present else "NEW"
+            click.echo(
+                f"{record.timestamp_text} {record.systolic}/{record.diastolic} mmHg "
+                f"pulse {record.pulse} {status}"
+            )
+
+        already_count = sum(already for _, already in statuses)
+        new_records = [record for record, already in statuses if not already]
+        click.echo(f"Input rows: {input_rows}")
+        click.echo(f"Exact duplicate input rows removed: {duplicate_rows}")
+        click.echo(f"Unique candidates: {len(records)}")
+        click.echo(f"Already present: {already_count}")
+        click.echo(f"New: {len(new_records)}")
+
+        if not confirm:
+            click.echo("Dry run: no Garmin readings were uploaded.")
+            return
+
+        uploaded = 0
+        failed = 0
+        for record in new_records:
+            try:
+                _add_bp_measurement(gc, record.timestamp, _bpm_record_as_measurement(record), Options())
+                click.echo(f"UPLOADED {record.timestamp_text}")
+                uploaded += 1
+            except Exception:
+                click.echo(f"FAILED {record.timestamp_text}: Garmin upload failed", err=True)
+                failed += 1
+
+        click.echo(f"Requested for upload: {len(new_records)}")
+        click.echo(f"Uploaded: {uploaded}")
+        click.echo(f"Skipped as already present: {already_count}")
+        click.echo(f"Failed: {failed}")
+        if failed:
+            raise click.ClickException(f"{failed} Garmin upload(s) failed")
+    except BaseException as exc:
+        primary_error = exc
+        raise
+    finally:
+        if gc is not None:
+            email = getattr(gc, "username", "") or _E("GARMIN_EMAIL") or config.get("garmin", {}).get("email", "")
+            try:
+                persist_garmin_tokens(config_path, email, gc)
+            except Exception:
+                L.warning("Failed to persist refreshed Garmin tokens")
+                if primary_error is None:
+                    click.echo("Warning: failed to persist refreshed Garmin tokens", err=True)
 
 
 @garmin_group.command(name="login")

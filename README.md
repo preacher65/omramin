@@ -277,6 +277,32 @@ Duplicates are automatically detected and skipped.
 
 ---
 
+### Importing blood pressure from CSV
+
+The import is a dry run unless `--confirm` is supplied:
+
+```sh
+omramin garmin import-bpm blood-pressure.csv
+omramin garmin import-bpm blood-pressure.csv --confirm
+```
+
+The CSV must be UTF-8, use exactly these columns in this order, and give every timestamp to whole-second precision
+with an explicit UTC offset or `Z`:
+
+```csv
+timestamp,systolic,diastolic,pulse
+2026-04-01T08:15:00+01:00,128,85,71
+2026-04-02T09:22:00+01:00,131,82,68
+```
+
+Completely empty physical lines are ignored, including before the header. Whitespace-only lines, leading or trailing
+whitespace in any field, multiline CSV records, and fractional-second timestamps are rejected. Exact duplicate input
+rows are collapsed and reported. Conflicting input or Garmin readings at the same UTC instant are rejected before any
+upload. A reading is already present only when its UTC instant, systolic, diastolic, and pulse values all match. This
+command writes only to Garmin Connect and never contacts OMRON.
+
+---
+
 ### Debugging
 
 Enable verbose logging:
